@@ -1,0 +1,130 @@
+name: Build Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "std = GPU 710 MHz, oc = GPU 802 MHz"
+        type: choice
+        options: [std, oc]
+        default: std
+      edition:
+        description: "AutoBoost = GPU game boost on, Standard = off"
+        type: choice
+        options: [AutoBoost, Standard]
+        default: AutoBoost
+
+permissions:
+  contents: read
+
+env:
+  KBUILD_BUILD_USER: builder
+  KBUILD_BUILD_HOST: github-actions
+  ANYKERNEL_REPO: https://github.com/xMikkkaa/AnyKernel3.git
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - name: Checkout (with NadekoSU submodule)
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+        fetch-depth: 1
+
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip lz4 xz-utils python3 \
+          gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+    - name: Cache Neutron Clang
+      uses: actions/cache@v6
+      with:
+        path: neutron-clang
+        key: neutron-clang-cache
+
+    - name: Setup Neutron Clang
+      run: |
+        mkdir -p neutron-clang
+        cd neutron-clang
+        if [ ! -f antman ]; then
+          curl -LO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+          chmod +x antman
+        fi
+        ./antman -S
+        echo "$(pwd)/bin" >> $GITHUB_PATH
+        clang --version | head -1
+
+    - name: Build kernel
+      run: |
+        START=$(date +%s)
+        [ -f KernelSU/kernel/Makefile ] || { echo "KernelSU submodule is empty"; exit 1; }
+        EDITION_ARG="${{ inputs.edition }}"
+        [ "$EDITION_ARG" = "Standard" ] && EDITION_ARG=""
+        export EDITION="$EDITION_ARG" PROFILE="${{ inputs.profile }}"
+        ./build_akedore.sh ksu 2>&1 | tee build.log
+        O=out; [ -n "$EDITION" ] && O="$O-$EDITION"; [ "$PROFILE" = "oc" ] && O="$O-oc"
+        echo "OUT_DIR=$O" >> $GITHUB_ENV
+        KSU_VERSION=$(grep -m1 -oP 'NadekoSU version code: \K[0-9]+' build.log || true)
+        echo "KSU_VERSION=${KSU_VERSION:-unknown}" >> $GITHUB_ENV
+        echo "DURATION=$(( ($(date +%s) - START) / 60 ))m" >> $GITHUB_ENV
+
+    - name: Package with AnyKernel3
+      run: |
+        git clone --depth 1 "$ANYKERNEL_REPO" AnyKernel3
+        cp "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" AnyKernel3/
+        NAME="Akedore-${{ inputs.edition }}-${{ inputs.profile }}-NadekoSU${KSU_VERSION}"
+        echo "ZIP_NAME=$NAME.zip" >> $GITHUB_ENV
+        mkdir -p zip
+        (cd AnyKernel3 && zip -r9 "../zip/$NAME.zip" . -x '.git*' '*.md')
+        ls -lh zip
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.ZIP_NAME }}
+        path: zip/*.zip
+        if-no-files-found: error
+        compression-level: 0
+
+    - name: Upload build log on failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-log
+        path: build.log
+        if-no-files-found: ignore
+
+    - name: Send to Telegram
+      env:
+        TG_TOKEN: ${{ secrets.TG_TOKEN }}
+        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+      run: |
+        [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ] || { echo "Telegram secrets not set, skipping"; exit 0; }
+        CAPTION="<b>Akedore</b> (${{ inputs.edition }}, ${{ inputs.profile }})
+        NadekoSU Version: ${KSU_VERSION}
+        Workflow: <a href=\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\">#${{ github.run_number }}</a>
+        Duration: ${DURATION}"
+        curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" \
+          -F "chat_id=${TG_CHAT_ID}" \
+          ${TG_THREAD_ID:+-F "message_thread_id=${TG_THREAD_ID}"} \
+          -F "parse_mode=HTML" \
+          -F "caption=${CAPTION}" \
+          -F "document=@zip/${ZIP_NAME}" | tee tg.json
+        grep -q '"ok":true' tg.json
+
+    - name: Notify Telegram on failure
+      if: failure()
+      env:
+        TG_TOKEN: ${{ secrets.TG_TOKEN }}
+        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+      run: |
+        [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ] || exit 0
+        curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+          -d "chat_id=${TG_CHAT_ID}" \
+          ${TG_THREAD_ID:+-d "message_thread_id=${TG_THREAD_ID}"} \
+          -d "text=Akedore build failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
