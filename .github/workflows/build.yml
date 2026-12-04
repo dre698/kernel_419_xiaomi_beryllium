@@ -31,7 +31,7 @@ jobs:
       uses: actions/checkout@v7
       with:
         submodules: recursive
-        fetch-depth: 1
+        fetch-depth: 0
 
     - name: Install build dependencies
       run: |
@@ -104,15 +104,17 @@ jobs:
         TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
       run: |
         [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ] || { echo "Telegram secrets not set, skipping"; exit 0; }
-        CAPTION="<b>Akedore</b> (${{ inputs.edition }}, ${{ inputs.profile }})
-        NadekoSU Version: ${KSU_VERSION}
-        Workflow: <a href=\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\">#${{ github.run_number }}</a>
-        Duration: ${DURATION}"
+        CAPTION=$(printf '%s\n' \
+          "<b>Akedore</b> (${{ inputs.edition }}, ${{ inputs.profile }})" \
+          "NadekoSU Version: ${KSU_VERSION}" \
+          "Workflow: <a href=\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\">#${{ github.run_number }}</a>" \
+          "Duration: ${DURATION}")
+        # --form-string: a value starting with "<" or "@" is otherwise read as a file by curl -F
         curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" \
-          -F "chat_id=${TG_CHAT_ID}" \
-          ${TG_THREAD_ID:+-F "message_thread_id=${TG_THREAD_ID}"} \
-          -F "parse_mode=HTML" \
-          -F "caption=${CAPTION}" \
+          --form-string "chat_id=${TG_CHAT_ID}" \
+          ${TG_THREAD_ID:+--form-string "message_thread_id=${TG_THREAD_ID}"} \
+          --form-string "parse_mode=HTML" \
+          --form-string "caption=${CAPTION}" \
           -F "document=@zip/${ZIP_NAME}" | tee tg.json
         grep -q '"ok":true' tg.json
 
